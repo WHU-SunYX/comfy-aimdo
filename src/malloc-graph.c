@@ -1,12 +1,15 @@
 #include "plat.h"
 #include "malloc-rogue.h"
 #include "vmm-ref.h"
+#include <time.h>
 
 #define MG_PAGE (8ULL * M)
 #define MG_PAGES 8192ULL
 #define MG_SMALL_PAGES (MG_PAGES / 8)
 #define MG_SMALL_LIMIT (4ULL * M)
 #define MG_SMALL_ALIGN 4096ULL
+#define MG_PROFILE_GROUPS 8
+#define MG_PROFILE_GROUP_MASK 0xffU
 #define RETURN_G_FAILED(cond, retval) \
     do { \
         if (cond) { \
@@ -85,6 +88,48 @@ struct AllocationState {
     bool physical_live[MG_PAGES];
 };
 
+typedef struct ProfileAllocation {
+    CUdeviceptr ptr;
+    size_t requested;
+    size_t aligned;
+    unsigned group;
+    struct ProfileAllocation *next;
+} ProfileAllocation;
+
+typedef struct {
+    uint64_t requested_bytes;
+    uint64_t aligned_bytes;
+    uint64_t allocations;
+} ProfileUsage;
+
+typedef struct {
+    uint64_t forward_index;
+    uint64_t peak_time_ns;
+    uint64_t peak_scope;
+    uint64_t trigger_requested_bytes;
+    uint64_t physical_bytes_at_peak;
+    uint64_t physical_bytes_at_end;
+    uint64_t graph_used_high_water_bytes;
+    uint64_t allocations;
+    uint64_t frees;
+    uint64_t replay_allocations;
+    uint64_t missed_events;
+    uint64_t escaped_allocations;
+    ProfileUsage peak;
+    ProfileUsage live_at_end;
+    ProfileUsage groups[MG_PROFILE_GROUPS];
+} ProfileSnapshot;
+
+typedef struct {
+    ProfileAllocation *allocations[SIZE_HASH_SIZE];
+    ProfileSnapshot snapshot;
+    ProfileUsage live;
+    ProfileUsage groups[MG_PROFILE_GROUPS];
+    size_t rogue_start;
+    uint32_t scope;
+    bool active;
+} GraphProfile;
+
 typedef struct {
     VirtualRange *base;
     VirtualRange *small_base;
@@ -113,6 +158,7 @@ typedef struct {
     size_t used;
     size_t peak_used;
     size_t rogue_count;
+    GraphProfile *profile;
 
     bool failed;
     bool complete;
@@ -124,6 +170,91 @@ typedef struct {
 } MallocGraph;
 
 static _Thread_local MallocGraph *active_graph;
+
+static ProfileAllocation **profile_find(GraphProfile *profile, CUdeviceptr ptr) {
+    unsigned bucket = ((ptr >> 12) ^ (ptr >> 23)) % SIZE_HASH_SIZE;
+    ProfileAllocation **entry = &profile->allocations[bucket];
+    while (*entry && (*entry)->ptr != ptr) {
+        entry = &(*entry)->next;
+    }
+    return entry;
+}
+
+static void profile_clear(GraphProfile *profile) {
+    for (size_t bucket = 0; bucket < SIZE_HASH_SIZE; bucket++) {
+        ProfileAllocation *entry = profile->allocations[bucket];
+        while (entry) {
+            ProfileAllocation *next = entry->next;
+            free(entry);
+            entry = next;
+        }
+        profile->allocations[bucket] = NULL;
+    }
+}
+
+static void profile_alloc(MallocGraph *g, CUdeviceptr ptr, size_t bytes, bool replay) {
+    GraphProfile *profile = g->profile;
+    if (!profile || !profile->active) {
+        return;
+    }
+
+    ProfileSnapshot *snapshot = &profile->snapshot;
+    snapshot->allocations++;
+    snapshot->replay_allocations += replay;
+    ProfileAllocation **entry = profile_find(profile, ptr);
+    if (*entry || !(*entry = malloc(sizeof(**entry)))) {
+        snapshot->missed_events++;
+        return;
+    }
+
+    unsigned group = profile->scope & MG_PROFILE_GROUP_MASK;
+    size_t aligned = ALIGN_UP(bytes, bytes < MG_SMALL_LIMIT ? MG_SMALL_ALIGN : MG_PAGE);
+    **entry = (ProfileAllocation){.ptr = ptr, .requested = bytes, .aligned = aligned,
+                                  .group = group};
+    ProfileUsage *usage = &profile->groups[group];
+    usage->requested_bytes += bytes;
+    usage->aligned_bytes += aligned;
+    usage->allocations++;
+    profile->live.requested_bytes += bytes;
+    profile->live.aligned_bytes += aligned;
+    profile->live.allocations++;
+    if (profile->live.aligned_bytes > snapshot->peak.aligned_bytes) {
+        struct timespec now;
+        snapshot->peak_time_ns = timespec_get(&now, TIME_UTC)
+            ? (uint64_t)now.tv_sec * 1000000000ULL + now.tv_nsec : 0;
+        snapshot->peak_scope = profile->scope;
+        snapshot->trigger_requested_bytes = bytes;
+        snapshot->physical_bytes_at_peak = (g->phys_count + g->small_pages) * MG_PAGE;
+        snapshot->peak = profile->live;
+        memcpy(snapshot->groups, profile->groups, sizeof(snapshot->groups));
+    }
+}
+
+static void profile_free(MallocGraph *g, CUdeviceptr ptr) {
+    GraphProfile *profile = g->profile;
+    if (!profile || !profile->active) {
+        return;
+    }
+
+    profile->snapshot.frees++;
+    ProfileAllocation **entry = profile_find(profile, ptr);
+    if (!*entry) {
+        profile->snapshot.missed_events++;
+        return;
+    }
+
+    // The allocation's owner can differ from the scope that drops its last reference.
+    ProfileAllocation *allocation = *entry;
+    *entry = allocation->next;
+    ProfileUsage *usage = &profile->groups[allocation->group];
+    usage->requested_bytes -= allocation->requested;
+    usage->aligned_bytes -= allocation->aligned;
+    usage->allocations--;
+    profile->live.requested_bytes -= allocation->requested;
+    profile->live.aligned_bytes -= allocation->aligned;
+    profile->live.allocations--;
+    free(allocation);
+}
 
 static bool rogue_va(MallocGraph *g, size_t va);
 static bool rogue_phys(MallocGraph *g, size_t phys);
@@ -885,6 +1016,7 @@ bool malloc_graph_alloc(CUdeviceptr *ptr, size_t size, CUstream stream, int *res
                 ? virtual_range_get(g->small_base) + match->value
                 : virtual_range_get(g->base) + match->value * MG_PAGE;
             *result = CUDA_SUCCESS;
+            profile_alloc(g, *ptr, size, true);
             return true;
         }
         RETURN_G_FAILED(g->failed, true);
@@ -933,6 +1065,7 @@ bool malloc_graph_alloc(CUdeviceptr *ptr, size_t size, CUstream stream, int *res
         add_used(g, bytes);
         *ptr = virtual_range_get(g->small_base) + offset;
         *result = CUDA_SUCCESS;
+        profile_alloc(g, *ptr, size, false);
         return true;
     }
 
@@ -996,6 +1129,7 @@ bool malloc_graph_alloc(CUdeviceptr *ptr, size_t size, CUstream stream, int *res
     add_used(g, pages * MG_PAGE);
     *ptr = virtual_range_get(g->base) + va * MG_PAGE;
     *result = CUDA_SUCCESS;
+    profile_alloc(g, *ptr, size, false);
     return true;
 }
 
@@ -1021,6 +1155,7 @@ bool malloc_graph_free(CUdeviceptr ptr, CUstream stream, int *result) {
         Event *match = find_event(g, type, value, 0, NULL);
         if (match) {
             g->state->cursor = match;
+            profile_free(g, ptr);
             return true;
         }
         RETURN_G_FAILED(!start_recording(g), true);
@@ -1039,6 +1174,7 @@ bool malloc_graph_free(CUdeviceptr ptr, CUstream stream, int *result) {
         *entry = range->next;
         g->used -= range->bytes;
         free(range);
+        profile_free(g, ptr);
         return true;
     }
 
@@ -1052,6 +1188,7 @@ bool malloc_graph_free(CUdeviceptr ptr, CUstream stream, int *result) {
     }
     g->used -= first->va_span * MG_PAGE;
     *first = (VirtualPage){};
+    profile_free(g, ptr);
     return true;
 }
 
@@ -1236,6 +1373,58 @@ SHARED_EXPORT uint64_t malloc_graph_stat(void *handle, int which) {
     }
 }
 
+SHARED_EXPORT bool malloc_graph_profile_begin(void *handle) {
+    MallocGraph *g = handle;
+    if (!g || g != active_graph || g->state->next) {
+        return false;
+    }
+    if (!g->profile) {
+        g->profile = calloc(1, sizeof(*g->profile));
+        if (!g->profile) {
+            return false;
+        }
+    }
+    GraphProfile *profile = g->profile;
+    if (profile->active) {
+        return false;
+    }
+    uint64_t forward_index = profile->snapshot.forward_index + 1;
+    memset(profile, 0, sizeof(*profile));
+    profile->snapshot.forward_index = forward_index;
+    profile->rogue_start = g->rogue_count;
+    profile->active = true;
+    return true;
+}
+
+SHARED_EXPORT uint32_t malloc_graph_profile_scope(void *handle, uint32_t scope) {
+    MallocGraph *g = handle;
+    if (!g || g != active_graph || !g->profile || !g->profile->active ||
+        (scope & MG_PROFILE_GROUP_MASK) >= MG_PROFILE_GROUPS) {
+        return 0;
+    }
+    uint32_t previous = g->profile->scope;
+    g->profile->scope = scope;
+    return previous;
+}
+
+SHARED_EXPORT bool malloc_graph_profile_end(void *handle, ProfileSnapshot *out, size_t size) {
+    MallocGraph *g = handle;
+    if (!g || g->owner_thread != &active_graph || !g->profile ||
+        !g->profile->active || !out || size != sizeof(*out)) {
+        return false;
+    }
+
+    GraphProfile *profile = g->profile;
+    profile->active = false;
+    profile->snapshot.physical_bytes_at_end = (g->phys_count + g->small_pages) * MG_PAGE;
+    profile->snapshot.graph_used_high_water_bytes = g->peak_used;
+    profile->snapshot.live_at_end = profile->live;
+    profile->snapshot.escaped_allocations = g->rogue_count - profile->rogue_start;
+    *out = profile->snapshot;
+    profile_clear(profile);
+    return true;
+}
+
 static void free_events(Event **events, size_t count) {
     for (size_t i = 0; i < count; i++) {
         Event *event = events[i];
@@ -1291,5 +1480,9 @@ SHARED_EXPORT void malloc_graph_destroy(void *handle) {
     free_small_ranges(g->small_unusable);
     free(g->root.snapshot);
     free_events(g->root.next, g->root.next_count);
+    if (g->profile) {
+        profile_clear(g->profile);
+        free(g->profile);
+    }
     free(g);
 }

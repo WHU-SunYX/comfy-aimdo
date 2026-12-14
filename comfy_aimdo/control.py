@@ -145,6 +145,14 @@ def init(implementation: str | None = None, simple_vram_headroom: int | None = N
     lib.malloc_graph_stat.argtypes = [ctypes.c_void_p, ctypes.c_int]
     lib.malloc_graph_stat.restype = ctypes.c_uint64
 
+    if hasattr(lib, "malloc_graph_profile_begin"):
+        lib.malloc_graph_profile_begin.argtypes = [ctypes.c_void_p]
+        lib.malloc_graph_profile_begin.restype = ctypes.c_bool
+        lib.malloc_graph_profile_scope.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        lib.malloc_graph_profile_scope.restype = ctypes.c_uint32
+        lib.malloc_graph_profile_end.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+        lib.malloc_graph_profile_end.restype = ctypes.c_bool
+
     lib.malloc_graph_destroy.argtypes = [ctypes.c_void_p]
     lib.malloc_graph_destroy.restype = None
 

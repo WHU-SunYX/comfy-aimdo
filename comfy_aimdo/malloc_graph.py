@@ -4,6 +4,37 @@ import ctypes
 from . import control
 
 
+class _ProfileUsage(ctypes.Structure):
+    _fields_ = [
+        ("requested_bytes", ctypes.c_uint64),
+        ("aligned_bytes", ctypes.c_uint64),
+        ("allocations", ctypes.c_uint64),
+    ]
+
+    def as_dict(self):
+        return {name: getattr(self, name) for name, _ in self._fields_}
+
+
+class _ProfileSnapshot(ctypes.Structure):
+    _fields_ = [
+        ("forward_index", ctypes.c_uint64),
+        ("peak_time_ns", ctypes.c_uint64),
+        ("peak_scope", ctypes.c_uint64),
+        ("trigger_requested_bytes", ctypes.c_uint64),
+        ("physical_bytes_at_peak", ctypes.c_uint64),
+        ("physical_bytes_at_end", ctypes.c_uint64),
+        ("graph_used_high_water_bytes", ctypes.c_uint64),
+        ("allocations", ctypes.c_uint64),
+        ("frees", ctypes.c_uint64),
+        ("replay_allocations", ctypes.c_uint64),
+        ("missed_events", ctypes.c_uint64),
+        ("escaped_allocations", ctypes.c_uint64),
+        ("peak", _ProfileUsage),
+        ("live_at_end", _ProfileUsage),
+        ("groups", _ProfileUsage * 8),
+    ]
+
+
 class MallocGraph:
     def __init__(self, handle, stream):
         self._handle = handle
@@ -67,6 +98,25 @@ class MallocGraph:
     virtual_bytes = property(lambda self: self._stat(1))
     physical_bytes = property(lambda self: self._stat(2))
     rogue_count = property(lambda self: self._stat(3))
+
+    def profile_begin(self):
+        begin = getattr(control.lib, "malloc_graph_profile_begin", None)
+        return begin is not None and begin(self._handle)
+
+    @contextlib.contextmanager
+    def profile_scope(self, scope):
+        set_scope = control.lib.malloc_graph_profile_scope
+        previous = set_scope(self._handle, scope)
+        try:
+            yield
+        finally:
+            set_scope(self._handle, previous)
+
+    def profile_end(self):
+        snapshot = _ProfileSnapshot()
+        if control.lib.malloc_graph_profile_end(self._handle, ctypes.byref(snapshot), ctypes.sizeof(snapshot)):
+            return snapshot
+        return None
 
     def __del__(self):
         handle = getattr(self, "_handle", None)
